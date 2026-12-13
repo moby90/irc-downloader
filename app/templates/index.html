@@ -6,14 +6,38 @@
   <title>IRC XDCC Downloader</title>
   <style>
     body { font-family: Arial, sans-serif; background: #12151c; color: #eef2f7; margin: 0; padding: 20px; }
-    .wrap { max-width: 1100px; margin: 0 auto; display: grid; gap: 18px; }
-    .card { background: #1b202b; border: 1px solid #2b3344; border-radius: 10px; padding: 16px; }
-    h2 { margin: 0 0 12px 0; font-size: 18px; }
+    .wrap { max-width: 1100px; margin: 0 auto; display: grid; gap: 14px; }
+    details.card { background: #1b202b; border: 1px solid #2b3344; border-radius: 10px; padding: 0; overflow: hidden; }
+    summary.card-header {
+      list-style: none;
+      cursor: pointer;
+      padding: 14px 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      user-select: none;
+      background: #1b202b;
+    }
+    summary.card-header::-webkit-details-marker { display: none; }
+    summary.card-header:hover { background: #222938; }
+    .card-title { margin: 0; font-size: 17px; font-weight: bold; }
+    .spoiler-tag {
+      font-size: 12px;
+      color: #9aa6bc;
+      background: #12161f;
+      border: 1px solid #2e384d;
+      padding: 4px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    details[open] > summary.card-header { border-bottom: 1px solid #2b3344; }
+    .card-body { padding: 16px; }
     .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
     .tab-btn { padding: 8px 18px; border-radius: 8px; border: 1px solid #394359; background: #12161f; color: #c9d4e8; font-weight: bold; cursor: pointer; }
     .tab-btn.active { background: #2d7ff9; border-color: #2d7ff9; color: #fff; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    input[type="text"] { flex: 1; min-width: 260px; padding: 10px 12px; border-radius: 8px; border: 1px solid #394359; background: #0f131a; color: #fff; font-size: 14px; }
+    input[type="text"], select { flex: 1; min-width: 240px; padding: 10px 12px; border-radius: 8px; border: 1px solid #394359; background: #0f131a; color: #fff; font-size: 14px; }
     button, a.btn { padding: 10px 16px; border-radius: 8px; border: none; background: #2d7ff9; color: #fff; font-weight: bold; cursor: pointer; text-decoration: none; font-size: 14px; }
     button:hover, a.btn:hover { background: #1e68d8; }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
@@ -36,56 +60,91 @@
 </head>
 <body>
   <div class="wrap">
-    <div class="card">
-      <h2>Stato IRC</h2>
-      <div class="row" style="justify-content: space-between;">
-        <div>
-          <div id="irc-status" class="status-warn">Controllo connessione IRC...</div>
-          <div class="muted">Server: {{ server }} — Canale: {{ channel }}</div>
+    <details class="card" id="sec-irc" open>
+      <summary class="card-header">
+        <span class="card-title">Stato IRC</span>
+        <span class="spoiler-tag" data-for="sec-irc">Nascondi</span>
+      </summary>
+      <div class="card-body">
+        <div class="row" style="justify-content: space-between;">
+          <div>
+            <div id="irc-status" class="status-warn">Controllo connessione IRC...</div>
+            <div class="muted">Server: {{ server }} — Canale: {{ channel }}</div>
+          </div>
+          <div>
+            <button type="button" id="irc-toggle-btn" class="danger" onclick="toggleIrcConnection()">Disconnetti IRC</button>
+          </div>
         </div>
-        <div>
-          <button type="button" id="irc-toggle-btn" class="danger" onclick="toggleIrcConnection()">Disconnetti IRC</button>
+      </div>
+    </details>
+
+    <details class="card" id="sec-search">
+      <summary class="card-header">
+        <span class="card-title">1. Ricerca su sito (REM / RLD)</span>
+        <span class="spoiler-tag" data-for="sec-search">Mostra</span>
+      </summary>
+      <div class="card-body">
+        <div class="tabs">
+          <button type="button" class="tab-btn active" id="tab-rem" onclick="switchTab('rem')">REM</button>
+          <button type="button" class="tab-btn" id="tab-rld" onclick="switchTab('rld')">RLD</button>
         </div>
+        <div class="row">
+          <input type="text" id="site-url" value="{{ rem_url }}" oninput="onManualUrlEdit()" />
+          <button type="button" onclick="loadFrame()">Carica riquadro</button>
+          <a class="btn" id="open-tab-btn" href="{{ rem_url }}" target="_blank" rel="noopener">Apri in nuova scheda</a>
+          <button type="button" class="secondary" id="refresh-btn" onclick="forceRefreshLinks()">Controlla svista ora</button>
+        </div>
+        <div id="svista-feedback" class="feedback checked">Sincronizzazione attiva con {{ svista_url }} — in attesa del primo controllo...</div>
+        <div class="muted" id="svista-meta"></div>
+        <iframe id="site-frame" src="{{ rem_url }}"></iframe>
       </div>
-    </div>
+    </details>
 
-    <div class="card">
-      <h2>1. Ricerca su sito (REM / RLD)</h2>
-      <div class="tabs">
-        <button type="button" class="tab-btn active" id="tab-rem" onclick="switchTab('rem')">REM</button>
-        <button type="button" class="tab-btn" id="tab-rld" onclick="switchTab('rld')">RLD</button>
+    <details class="card" id="sec-folder">
+      <summary class="card-header">
+        <span class="card-title">2. Cartella di salvataggio</span>
+        <span class="spoiler-tag" data-for="sec-folder">Mostra</span>
+      </summary>
+      <div class="card-body">
+        <div class="row">
+          <label for="dest-folder">Cartella destinazione:</label>
+          <select id="dest-folder" onchange="onFolderChange()"></select>
+          <button type="button" class="secondary" onclick="loadFolders()">Aggiorna cartelle</button>
+        </div>
+        <div class="muted" id="folder-hint">Salvataggio attivo in: /downloads</div>
       </div>
-      <div class="row">
-        <input type="text" id="site-url" value="{{ rem_url }}" oninput="onManualUrlEdit()" />
-        <button type="button" onclick="loadFrame()">Carica riquadro</button>
-        <a class="btn" id="open-tab-btn" href="{{ rem_url }}" target="_blank" rel="noopener">Apri in nuova scheda</a>
-        <button type="button" class="secondary" id="refresh-btn" onclick="forceRefreshLinks()">Controlla svista ora</button>
-      </div>
-      <div id="svista-feedback" class="feedback checked">Sincronizzazione attiva con {{ svista_url }} — in attesa del primo controllo...</div>
-      <div class="muted" id="svista-meta"></div>
-      <iframe id="site-frame" src="{{ rem_url }}"></iframe>
-    </div>
+    </details>
 
-    <div class="card">
-      <h2>2. Invio comando / link a IRC</h2>
-      <div class="row">
-        <input type="text" id="irc-input" placeholder="Incolla qui il link o comando XDCC (es. /msg BOT xdcc send #123)" />
-        <button type="button" onclick="sendToIrc()">Invia a IRC</button>
+    <details class="card" id="sec-send" open>
+      <summary class="card-header">
+        <span class="card-title">3. Invio comando / link a IRC</span>
+        <span class="spoiler-tag" data-for="sec-send">Nascondi</span>
+      </summary>
+      <div class="card-body">
+        <div class="row">
+          <input type="text" id="irc-input" placeholder="Incolla qui il link o comando XDCC (es. /msg BOT xdcc send #123)" />
+          <button type="button" onclick="sendToIrc()">Invia a IRC</button>
+        </div>
+        <div id="irc-msg" class="msg" style="display:none;"></div>
       </div>
-      <div id="irc-msg" class="msg" style="display:none;"></div>
-    </div>
+    </details>
 
-    <div class="card">
-      <h2>Download DCC</h2>
-      <table>
-        <thead>
-          <tr><th>File</th><th>Progresso</th><th>Stato</th></tr>
-        </thead>
-        <tbody id="dl-body">
-          <tr><td colspan="3" class="muted">Nessun download attivo</td></tr>
-        </tbody>
-      </table>
-    </div>
+    <details class="card" id="sec-downloads" open>
+      <summary class="card-header">
+        <span class="card-title">Download DCC</span>
+        <span class="spoiler-tag" data-for="sec-downloads">Nascondi</span>
+      </summary>
+      <div class="card-body">
+        <table>
+          <thead>
+            <tr><th>File</th><th>Destinazione</th><th>Progresso</th><th>Stato</th></tr>
+          </thead>
+          <tbody id="dl-body">
+            <tr><td colspan="4" class="muted">Nessun download attivo</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
   </div>
 
   <script>
@@ -94,10 +153,43 @@
     let lastSeenCheckCount = 0;
     let ircIsConnected = false;
 
+    const SPOILER_STORAGE_KEY = "irc_downloader_spoilers_v1";
+
     const tabUrls = {
       rem: {{ rem_url | tojson }},
       rld: {{ rld_url | tojson }}
     };
+
+    function syncSpoilerLabel(detailsEl) {
+      const badge = document.querySelector(`.spoiler-tag[data-for="${detailsEl.id}"]`);
+      if (badge) {
+        badge.textContent = detailsEl.open ? "Nascondi" : "Mostra";
+      }
+    }
+
+    function initSpoilers() {
+      let saved = {};
+      try {
+        saved = JSON.parse(localStorage.getItem(SPOILER_STORAGE_KEY) || "{}");
+      } catch (e) {
+        saved = {};
+      }
+
+      document.querySelectorAll("details.card").forEach(detailsEl => {
+        if (Object.prototype.hasOwnProperty.call(saved, detailsEl.id)) {
+          detailsEl.open = Boolean(saved[detailsEl.id]);
+        }
+        syncSpoilerLabel(detailsEl);
+        detailsEl.addEventListener("toggle", () => {
+          syncSpoilerLabel(detailsEl);
+          try {
+            const current = JSON.parse(localStorage.getItem(SPOILER_STORAGE_KEY) || "{}");
+            current[detailsEl.id] = detailsEl.open;
+            localStorage.setItem(SPOILER_STORAGE_KEY, JSON.stringify(current));
+          } catch (e) {}
+        });
+      });
+    }
 
     function applyActiveTabToUi(reloadIframe = true) {
       document.getElementById("tab-rem").classList.toggle("active", activeTab === "rem");
@@ -127,6 +219,47 @@
       tabUrls[activeTab] = url;
       document.getElementById("open-tab-btn").href = url;
       document.getElementById("site-frame").src = url;
+    }
+
+    function updateFolderHint(folder, nasMounted) {
+      const hint = document.getElementById("folder-hint");
+      if (nasMounted === false) {
+        hint.textContent = "Salvataggio attivo in: " + folder + " (dataset /nas_smb non montato nel container)";
+      } else {
+        hint.textContent = "Salvataggio attivo in: " + folder;
+      }
+    }
+
+    async function loadFolders() {
+      try {
+        const res = await fetch("/api/folders");
+        const data = await res.json();
+        if (!data.ok) return;
+        const sel = document.getElementById("dest-folder");
+        const folders = data.folders || [];
+        sel.innerHTML = folders.map(f => `<option value="${f}">${f}</option>`).join("");
+        if (data.selected_dir && folders.includes(data.selected_dir)) {
+          sel.value = data.selected_dir;
+        }
+        updateFolderHint(sel.value || data.selected_dir || "/downloads", data.nas_mounted);
+      } catch (e) {}
+    }
+
+    async function onFolderChange() {
+      const sel = document.getElementById("dest-folder");
+      const folder = sel.value;
+      if (!folder) return;
+      try {
+        const res = await fetch("/api/select-folder", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ folder })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          updateFolderHint(data.selected_dir, true);
+        }
+      } catch (e) {}
     }
 
     function showFeedback(text, type = "checked") {
@@ -201,13 +334,15 @@
 
     async function sendToIrc() {
       const input = document.getElementById("irc-input");
+      const folderEl = document.getElementById("dest-folder");
+      const folder = folderEl ? folderEl.value : "";
       const text = input.value.trim();
       const box = document.getElementById("irc-msg");
       if (!text) return;
       const res = await fetch("/api/send-irc", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text })
+        body: JSON.stringify({ text, folder })
       });
       const data = await res.json();
       box.style.display = "block";
@@ -261,18 +396,28 @@
           el.textContent = "Disconnesso dal server IRC (riconnessione automatica)";
         }
 
+        if (data.selected_dir) {
+          const sel = document.getElementById("dest-folder");
+          if (sel && [...sel.options].some(o => o.value === data.selected_dir)) {
+            sel.value = data.selected_dir;
+          }
+          updateFolderHint(data.selected_dir);
+        }
+
         if (data.links) applyLinksSnapshot(data.links, false);
 
         const tbody = document.getElementById("dl-body");
         if (data.downloads && data.downloads.length > 0) {
           tbody.innerHTML = data.downloads.map(d =>
-            `<tr><td>${d.filename}</td><td>${d.percent}%</td><td>${d.status}</td></tr>`
+            `<tr><td>${d.filename}</td><td>${d.dest_dir || "/downloads"}</td><td>${d.percent}%</td><td>${d.status}</td></tr>`
           ).join("");
         }
       } catch (e) {}
     }
 
+    initSpoilers();
     applyActiveTabToUi(true);
+    loadFolders();
     setInterval(refreshStatus, 2500);
     refreshStatus();
   </script>
