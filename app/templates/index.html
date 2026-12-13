@@ -18,6 +18,8 @@
     button:hover, a.btn:hover { background: #1e68d8; }
     button.secondary { background: #2a3346; }
     button.secondary:hover { background: #38445d; }
+    button.danger { background: #9e3b3b; }
+    button.danger:hover { background: #b84545; }
     .muted { color: #9aa6bc; font-size: 13px; margin-top: 8px; }
     .feedback { margin-top: 10px; padding: 10px 12px; border-radius: 8px; font-size: 13px; border: 1px solid #2c3548; background: #12161f; }
     .feedback.updated { border-color: #2ea05b; background: #13281d; color: #7ef0a6; font-weight: bold; }
@@ -35,8 +37,15 @@
   <div class="wrap">
     <div class="card">
       <h2>Stato IRC</h2>
-      <div id="irc-status" class="status-warn">Controllo connessione IRC...</div>
-      <div class="muted">Server: {{ server }} — Canale: {{ channel }}</div>
+      <div class="row" style="justify-content: space-between;">
+        <div>
+          <div id="irc-status" class="status-warn">Controllo connessione IRC...</div>
+          <div class="muted">Server: {{ server }} — Canale: {{ channel }}</div>
+        </div>
+        <div>
+          <button type="button" id="irc-toggle-btn" class="danger" onclick="toggleIrcConnection()">Disconnetti IRC</button>
+        </div>
+      </div>
     </div>
 
     <div class="card">
@@ -82,6 +91,7 @@
     let activeTab = "rem";
     let lastSeenUpdate = null;
     let lastSeenCheckCount = 0;
+    let ircIsConnected = false;
 
     const tabUrls = {
       rem: {{ rem_url | tojson }},
@@ -204,17 +214,44 @@
       if (data.ok) input.value = "";
     }
 
+    async function toggleIrcConnection() {
+      const btn = document.getElementById("irc-toggle-btn");
+      btn.disabled = true;
+      const endpoint = ircIsConnected ? "/api/irc/disconnect" : "/api/irc/connect";
+      try {
+        await fetch(endpoint, { method: "POST" });
+        await refreshStatus();
+      } catch (e) {}
+      finally {
+        btn.disabled = false;
+      }
+    }
+
     async function refreshStatus() {
       try {
         const res = await fetch("/api/status");
         const data = await res.json();
         const el = document.getElementById("irc-status");
+        const btn = document.getElementById("irc-toggle-btn");
+
+        ircIsConnected = Boolean(data.irc_connected);
+        if (ircIsConnected) {
+          btn.textContent = "Disconnetti IRC";
+          btn.className = "danger";
+        } else {
+          btn.textContent = "Connetti IRC";
+          btn.className = "";
+        }
+
         if (data.irc_connected && data.irc_joined) {
           el.className = "status-ok";
           el.textContent = "Connesso e unito al canale IRC";
         } else if (data.irc_connected) {
           el.className = "status-warn";
           el.textContent = "Connesso al server IRC, in attesa di entrare nel canale...";
+        } else if (data.manual_disconnect) {
+          el.className = "status-warn";
+          el.textContent = "Disconnesso manualmente dal server IRC";
         } else {
           el.className = "status-warn";
           el.textContent = "Disconnesso dal server IRC (riconnessione automatica)";
