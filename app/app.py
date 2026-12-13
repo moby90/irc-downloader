@@ -28,7 +28,10 @@ downloads_status = {}
 status_lock = threading.Lock()
 
 dest_lock = threading.Lock()
-selected_download_dir = DOWNLOAD_DIR
+selected_download_dir = os.path.realpath(DOWNLOAD_DIR)
+
+folders_cache = {"ts": 0.0, "items": []}
+folders_cache_lock = threading.Lock()
 
 links_lock = threading.Lock()
 site_links = {
@@ -45,28 +48,70 @@ site_links = {
 def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-def list_allowed_folders():
+def _collect_limited_dirs(base_dir, max_depth=1):
+    found = []
+    if not base_dir or not os.path.isdir(base_dir):
+        return found
+    root_real = os.path.realpath(base_dir)
+    found.append(root_real)
+
+    def _walk_level(current_path, depth):
+        if depth > max_depth:
+            return
+        try:
+            with os.scandir(current_path) as it:
+                entries = sorted(
+                    (
+                        e for e in it
+                        if e.is_dir(follow_symlinks=False)
+                        and not e.name.startswith(".")
+                        and e.name != "@eaDir"
+                    ),
+                    key=lambda e: e.name.lower(),
+                )
+        except OSError:
+            return
+        for entry in entries:
+            full_real = os.path.realpath(entry.path)
+            if full_real == root_real or full_real.startswith(root_real + os.sep):
+                if full_real not in found:
+                    found.append(full_real)
+                if depth < max_depth:
+                    _walk_level(full_real, depth + 1)
+
+    _walk_level(root_real, 1)
+    return found
+
+def list_allowed_folders(force_refresh=False):
+    now_ts = time.monotonic()
+    with folders_cache_lock:
+        if not force_refresh and (now_ts - folders_cache["ts"]) < 30 and folders_cache["items"]:
+            return list(folders_cache["items"])
+
     folders = []
     if os.path.isdir(DOWNLOAD_DIR):
-        folders.append(DOWNLOAD_DIR)
+        folders.append(os.path.realpath(DOWNLOAD_DIR))
 
     if os.path.isdir(NAS_ROOT_DIR):
-        root_real = os.path.realpath(NAS_ROOT_DIR)
-        folders.append(root_real)
-        for current_root, dirnames, _ in os.walk(root_real):
-            dirnames[:] = sorted(
-                d for d in dirnames
-                if not d.startswith(".") and d != "@eaDir"
-            )
-            for d in dirnames:
-                full_path = os.path.realpath(os.path.join(current_root, d))
-                if full_path == root_real or full_path.startswith(root_real + os.sep):
-                    folders.append(full_path)
+        nas_real = os.path.realpath(NAS_ROOT_DIR)
+        folders.extend(_collect_limited_dirs(nas_real, max_depth=1))
+        for sub_name in ("Media", "media"):
+            sub_path = os.path.join(nas_real, sub_name)
+            if os.path.isdir(sub_path):
+                folders.extend(_collect_limited_dirs(sub_path, max_depth=1))
+                for media_cat in ("Film", "film", "Serie TV", "Serie", "serie"):
+                    cat_path = os.path.join(sub_path, media_cat)
+                    if os.path.isdir(cat_path):
+                        folders.extend(_collect_limited_dirs(cat_path, max_depth=1))
 
     unique = []
     for p in folders:
         if p not in unique:
             unique.append(p)
+
+    with folders_cache_lock:
+        folders_cache["ts"] = time.monotonic()
+        folders_cache["items"] = list(unique)
     return unique
 
 def resolve_safe_target_dir(candidate_dir):
@@ -79,7 +124,7 @@ def resolve_safe_target_dir(candidate_dir):
         curr = os.path.realpath(selected_download_dir)
     if curr in allowed and os.path.isdir(curr):
         return curr
-    return DOWNLOAD_DIR
+    return os.path.realpath(DOWNLOAD_DIR)
 
 def extract_url_from_element(el, base_url):
     href = (el.get("href") or "").strip()
@@ -377,7 +422,8 @@ def index():
 
 @app.route("/api/folders", methods=["GET"])
 def api_folders():
-    folders = list_allowed_folders()
+    force = request.args.get("refresh") == "1"
+    folders = list_allowed_folders(force_refresh=force)
     current_dir = resolve_safe_target_dir(None)
     return jsonify({
         "ok": True,
