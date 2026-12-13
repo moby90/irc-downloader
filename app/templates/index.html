@@ -16,6 +16,7 @@
     input[type="text"] { flex: 1; min-width: 260px; padding: 10px 12px; border-radius: 8px; border: 1px solid #394359; background: #0f131a; color: #fff; font-size: 14px; }
     button, a.btn { padding: 10px 16px; border-radius: 8px; border: none; background: #2d7ff9; color: #fff; font-weight: bold; cursor: pointer; text-decoration: none; font-size: 14px; }
     button:hover, a.btn:hover { background: #1e68d8; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
     button.secondary { background: #2a3346; }
     button.secondary:hover { background: #38445d; }
     button.danger { background: #9e3b3b; }
@@ -216,8 +217,11 @@
 
     async function toggleIrcConnection() {
       const btn = document.getElementById("irc-toggle-btn");
+      const el = document.getElementById("irc-status");
       btn.disabled = true;
       const endpoint = ircIsConnected ? "/api/irc/disconnect" : "/api/irc/connect";
+      el.className = "status-warn";
+      el.textContent = ircIsConnected ? "Disconnessione dal server IRC in corso..." : "Connessione al server IRC in corso...";
       try {
         await fetch(endpoint, { method: "POST" });
         await refreshStatus();
