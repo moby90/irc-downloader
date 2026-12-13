@@ -48,6 +48,27 @@ site_links = {
 def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
+def invalidate_folders_cache():
+    with folders_cache_lock:
+        folders_cache["ts"] = 0.0
+        folders_cache["items"] = []
+
+def sanitize_folder_name(raw_name):
+    name = (raw_name or "").strip()
+    if not name or name in (".", ".."):
+        return None
+    if "/" in name or "\\" in name or "\x00" in name:
+        return None
+    if name.startswith(".") or name == "@eaDir":
+        return None
+    return name
+
+def get_protected_root_dirs():
+    roots = {os.path.realpath(DOWNLOAD_DIR)}
+    if NAS_ROOT_DIR:
+        roots.add(os.path.realpath(NAS_ROOT_DIR))
+    return roots
+
 def _collect_limited_dirs(base_dir, max_depth=1):
     found = []
     if not base_dir or not os.path.isdir(base_dir):
@@ -103,6 +124,11 @@ def list_allowed_folders(force_refresh=False):
                     cat_path = os.path.join(sub_path, media_cat)
                     if os.path.isdir(cat_path):
                         folders.extend(_collect_limited_dirs(cat_path, max_depth=1))
+
+    with dest_lock:
+        curr_sel = selected_download_dir
+    if curr_sel and os.path.isdir(curr_sel) and curr_sel not in folders:
+        folders.append(curr_sel)
 
     unique = []
     for p in folders:
@@ -444,6 +470,87 @@ def api_select_folder():
     with dest_lock:
         selected_download_dir = cand_real
     return jsonify({"ok": True, "selected_dir": cand_real})
+
+@app.route("/api/create-folder", methods=["POST"])
+def api_create_folder():
+    global selected_download_dir
+    payload = request.get_json() or {}
+    parent_dir = (payload.get("parent_dir") or "").strip()
+    folder_name = sanitize_folder_name(payload.get("name"))
+
+    if not folder_name:
+        return jsonify({"ok": False, "error": "Nome cartella non valido (non usare /, \\, .. o cartelle nascoste)."})
+
+    allowed = list_allowed_folders()
+    parent_real = os.path.realpath(parent_dir) if parent_dir else resolve_safe_target_dir(None)
+    if parent_real not in allowed or not os.path.isdir(parent_real):
+        return jsonify({"ok": False, "error": "Cartella padre non valida o non consentita."})
+
+    new_path = os.path.realpath(os.path.join(parent_real, folder_name))
+    if not new_path.startswith(parent_real + os.sep):
+        return jsonify({"ok": False, "error": "Percorso di destinazione non consentito."})
+
+    try:
+        os.makedirs(new_path, exist_ok=True)
+    except OSError as e:
+        return jsonify({"ok": False, "error": f"Errore nella creazione della cartella: {e}"})
+
+    invalidate_folders_cache()
+    with dest_lock:
+        selected_download_dir = new_path
+    folders = list_allowed_folders(force_refresh=True)
+    return jsonify({
+        "ok": True,
+        "message": f"Cartella creata e selezionata: {new_path}",
+        "selected_dir": new_path,
+        "folders": folders,
+    })
+
+@app.route("/api/rename-folder", methods=["POST"])
+def api_rename_folder():
+    global selected_download_dir
+    payload = request.get_json() or {}
+    target_dir = (payload.get("target_dir") or "").strip()
+    new_name = sanitize_folder_name(payload.get("new_name"))
+
+    if not new_name:
+        return jsonify({"ok": False, "error": "Nuovo nome cartella non valido (non usare /, \\, .. o cartelle nascoste)."})
+
+    allowed = list_allowed_folders()
+    src_real = os.path.realpath(target_dir) if target_dir else resolve_safe_target_dir(None)
+    if src_real not in allowed or not os.path.isdir(src_real):
+        return jsonify({"ok": False, "error": "Cartella da rinominare non valida o non consentita."})
+
+    if src_real in get_protected_root_dirs():
+        return jsonify({"ok": False, "error": "Non è consentito rinominare la cartella radice principale."})
+
+    parent_real = os.path.dirname(src_real)
+    dst_real = os.path.realpath(os.path.join(parent_real, new_name))
+
+    if src_real == dst_real:
+        return jsonify({"ok": True, "message": "Il nome della cartella è già questo.", "selected_dir": src_real})
+
+    if os.path.exists(dst_real):
+        return jsonify({"ok": False, "error": "Esiste già una cartella o un elemento con questo nome."})
+
+    try:
+        os.rename(src_real, dst_real)
+    except OSError as e:
+        return jsonify({"ok": False, "error": f"Errore durante la rinomina: {e}"})
+
+    invalidate_folders_cache()
+    with dest_lock:
+        if selected_download_dir == src_real or selected_download_dir.startswith(src_real + os.sep):
+            selected_download_dir = dst_real + selected_download_dir[len(src_real):]
+        curr_sel = selected_download_dir
+
+    folders = list_allowed_folders(force_refresh=True)
+    return jsonify({
+        "ok": True,
+        "message": f"Cartella rinominata in: {dst_real}",
+        "selected_dir": curr_sel,
+        "folders": folders,
+    })
 
 @app.route("/api/links", methods=["GET"])
 def api_links():
