@@ -37,7 +37,7 @@
     .tab-btn { padding: 8px 18px; border-radius: 8px; border: 1px solid #394359; background: #12161f; color: #c9d4e8; font-weight: bold; cursor: pointer; }
     .tab-btn.active { background: #2d7ff9; border-color: #2d7ff9; color: #fff; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    input[type="text"], select { flex: 1; min-width: 240px; padding: 10px 12px; border-radius: 8px; border: 1px solid #394359; background: #0f131a; color: #fff; font-size: 14px; }
+    input[type="text"], select { flex: 1; min-width: 220px; padding: 10px 12px; border-radius: 8px; border: 1px solid #394359; background: #0f131a; color: #fff; font-size: 14px; }
     button, a.btn { padding: 10px 16px; border-radius: 8px; border: none; background: #2d7ff9; color: #fff; font-weight: bold; cursor: pointer; text-decoration: none; font-size: 14px; }
     button:hover, a.btn:hover { background: #1e68d8; }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
@@ -109,9 +109,21 @@
         <div class="row">
           <label for="dest-folder">Cartella destinazione:</label>
           <select id="dest-folder" onchange="onFolderChange()"></select>
-          <button type="button" class="secondary" onclick="loadFolders()">Aggiorna cartelle</button>
+          <button type="button" class="secondary" onclick="loadFolders(true)">Aggiorna cartelle</button>
         </div>
         <div class="muted" id="folder-hint">Salvataggio attivo in: /downloads</div>
+
+        <div class="row" style="margin-top: 14px;">
+          <input type="text" id="new-folder-name" placeholder="Nome nuova sottocartella dentro la cartella selezionata" />
+          <button type="button" class="secondary" onclick="createFolder()">Crea cartella</button>
+        </div>
+
+        <div class="row" style="margin-top: 10px;">
+          <input type="text" id="rename-folder-name" placeholder="Nuovo nome per la cartella selezionata" />
+          <button type="button" class="secondary" onclick="renameFolder()">Rinomina</button>
+        </div>
+
+        <div id="folder-msg" class="msg" style="display:none;"></div>
       </div>
     </details>
 
@@ -221,6 +233,21 @@
       document.getElementById("site-frame").src = url;
     }
 
+    function showFolderMsg(text, isError = false) {
+      const box = document.getElementById("folder-msg");
+      box.style.display = "block";
+      box.style.borderColor = isError ? "#9e3b3b" : "#2c3548";
+      box.style.color = isError ? "#ff9e9e" : "#eef2f7";
+      box.textContent = text;
+    }
+
+    function syncRenamePlaceholder(folderPath) {
+      const inp = document.getElementById("rename-folder-name");
+      if (!inp || !folderPath) return;
+      const parts = folderPath.split("/").filter(Boolean);
+      inp.placeholder = parts.length ? `Nuovo nome per "${parts[parts.length - 1]}"` : "Nuovo nome cartella";
+    }
+
     function updateFolderHint(folder, nasMounted) {
       const hint = document.getElementById("folder-hint");
       if (nasMounted === false) {
@@ -228,20 +255,26 @@
       } else {
         hint.textContent = "Salvataggio attivo in: " + folder;
       }
+      syncRenamePlaceholder(folder);
     }
 
-    async function loadFolders() {
+    function populateFolderSelect(folders, selectedDir, nasMounted) {
+      const sel = document.getElementById("dest-folder");
+      const list = folders || [];
+      sel.innerHTML = list.map(f => `<option value="${f}">${f}</option>`).join("");
+      if (selectedDir && list.includes(selectedDir)) {
+        sel.value = selectedDir;
+      }
+      updateFolderHint(sel.value || selectedDir || "/downloads", nasMounted);
+    }
+
+    async function loadFolders(force = false) {
       try {
-        const res = await fetch("/api/folders");
+        const qs = force ? "?refresh=1" : "";
+        const res = await fetch("/api/folders" + qs);
         const data = await res.json();
         if (!data.ok) return;
-        const sel = document.getElementById("dest-folder");
-        const folders = data.folders || [];
-        sel.innerHTML = folders.map(f => `<option value="${f}">${f}</option>`).join("");
-        if (data.selected_dir && folders.includes(data.selected_dir)) {
-          sel.value = data.selected_dir;
-        }
-        updateFolderHint(sel.value || data.selected_dir || "/downloads", data.nas_mounted);
+        populateFolderSelect(data.folders, data.selected_dir, data.nas_mounted);
       } catch (e) {}
     }
 
@@ -260,6 +293,64 @@
           updateFolderHint(data.selected_dir, true);
         }
       } catch (e) {}
+    }
+
+    async function createFolder() {
+      const parentDir = document.getElementById("dest-folder").value;
+      const nameInput = document.getElementById("new-folder-name");
+      const name = nameInput.value.trim();
+      if (!name) {
+        showFolderMsg("Inserisci il nome della nuova cartella.", true);
+        return;
+      }
+      try {
+        const res = await fetch("/api/create-folder", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ parent_dir: parentDir, name })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          showFolderMsg(data.error || "Errore nella creazione della cartella.", true);
+          return;
+        }
+        nameInput.value = "";
+        populateFolderSelect(data.folders, data.selected_dir, true);
+        showFolderMsg(data.message || "Cartella creata.");
+      } catch (e) {
+        showFolderMsg("Errore di rete durante la creazione della cartella.", true);
+      }
+    }
+
+    async function renameFolder() {
+      const targetDir = document.getElementById("dest-folder").value;
+      const nameInput = document.getElementById("rename-folder-name");
+      const newName = nameInput.value.trim();
+      if (!targetDir) {
+        showFolderMsg("Seleziona prima una cartella.", true);
+        return;
+      }
+      if (!newName) {
+        showFolderMsg("Inserisci il nuovo nome della cartella.", true);
+        return;
+      }
+      try {
+        const res = await fetch("/api/rename-folder", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target_dir: targetDir, new_name: newName })
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          showFolderMsg(data.error || "Errore durante la rinomina.", true);
+          return;
+        }
+        nameInput.value = "";
+        populateFolderSelect(data.folders, data.selected_dir, true);
+        showFolderMsg(data.message || "Cartella rinominata.");
+      } catch (e) {
+        showFolderMsg("Errore di rete durante la rinomina della cartella.", true);
+      }
     }
 
     function showFeedback(text, type = "checked") {
