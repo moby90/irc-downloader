@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IRC XDCC Downloader</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #12151c; color: #eef2f7; margin: 0; padding: 20px; }
+    .wrap { max-width: 1100px; margin: 0 auto; display: grid; gap: 18px; }
+    .card { background: #1b202b; border: 1px solid #2b3344; border-radius: 10px; padding: 16px; }
+    h2 { margin: 0 0 12px 0; font-size: 18px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .tab-btn { padding: 8px 18px; border-radius: 8px; border: 1px solid #394359; background: #12161f; color: #c9d4e8; font-weight: bold; cursor: pointer; }
+    .tab-btn.active { background: #2d7ff9; border-color: #2d7ff9; color: #fff; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input[type="text"] { flex: 1; min-width: 260px; padding: 10px 12px; border-radius: 8px; border: 1px solid #394359; background: #0f131a; color: #fff; font-size: 14px; }
+    button, a.btn { padding: 10px 16px; border-radius: 8px; border: none; background: #2d7ff9; color: #fff; font-weight: bold; cursor: pointer; text-decoration: none; font-size: 14px; }
+    button:hover, a.btn:hover { background: #1e68d8; }
+    button.secondary { background: #2a3346; }
+    button.secondary:hover { background: #38445d; }
+    .muted { color: #9aa6bc; font-size: 13px; margin-top: 8px; }
+    .feedback { margin-top: 10px; padding: 10px 12px; border-radius: 8px; font-size: 13px; border: 1px solid #2c3548; background: #12161f; }
+    .feedback.updated { border-color: #2ea05b; background: #13281d; color: #7ef0a6; font-weight: bold; }
+    .feedback.checked { border-color: #365f9e; background: #121d2f; color: #9ec5ff; }
+    .feedback.err { border-color: #9e3b3b; background: #2b1414; color: #ff9e9e; }
+    iframe { width: 100%; height: 480px; border: 1px solid #2b3344; border-radius: 8px; background: #fff; margin-top: 12px; }
+    .status-ok { color: #4cd97b; font-weight: bold; }
+    .status-warn { color: #ffb84d; font-weight: bold; }
+    .msg { margin-top: 10px; padding: 10px; border-radius: 8px; background: #12161f; border: 1px solid #2c3548; white-space: pre-wrap; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #293142; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h2>Stato IRC</h2>
+      <div id="irc-status" class="status-warn">Controllo connessione IRC...</div>
+      <div class="muted">Server: {{ server }} — Canale: {{ channel }}</div>
+    </div>
+
+    <div class="card">
+      <h2>1. Ricerca su sito (REM / RLD)</h2>
+      <div class="tabs">
+        <button type="button" class="tab-btn active" id="tab-rem" onclick="switchTab('rem')">REM</button>
+        <button type="button" class="tab-btn" id="tab-rld" onclick="switchTab('rld')">RLD</button>
+      </div>
+      <div class="row">
+        <input type="text" id="site-url" value="{{ rem_url }}" oninput="onManualUrlEdit()" />
+        <button type="button" onclick="loadFrame()">Carica riquadro</button>
+        <a class="btn" id="open-tab-btn" href="{{ rem_url }}" target="_blank" rel="noopener">Apri in nuova scheda</a>
+        <button type="button" class="secondary" id="refresh-btn" onclick="forceRefreshLinks()">Controlla svista ora</button>
+      </div>
+      <div id="svista-feedback" class="feedback checked">Sincronizzazione attiva con {{ svista_url }} — in attesa del primo controllo...</div>
+      <div class="muted" id="svista-meta"></div>
+      <iframe id="site-frame" src="{{ rem_url }}"></iframe>
+    </div>
+
+    <div class="card">
+      <h2>2. Invio comando / link a IRC</h2>
+      <div class="row">
+        <input type="text" id="irc-input" placeholder="Incolla qui il link o comando XDCC (es. /msg BOT xdcc send #123)" />
+        <button type="button" onclick="sendToIrc()">Invia a IRC</button>
+      </div>
+      <div id="irc-msg" class="msg" style="display:none;"></div>
+    </div>
+
+    <div class="card">
+      <h2>Download DCC</h2>
+      <table>
+        <thead>
+          <tr><th>File</th><th>Progresso</th><th>Stato</th></tr>
+        </thead>
+        <tbody id="dl-body">
+          <tr><td colspan="3" class="muted">Nessun download attivo</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    let activeTab = "rem";
+    let lastSeenUpdate = null;
+    let lastSeenCheckCount = 0;
+
+    const tabUrls = {
+      rem: {{ rem_url | tojson }},
+      rld: {{ rld_url | tojson }}
+    };
+
+    function applyActiveTabToUi(reloadIframe = true) {
+      document.getElementById("tab-rem").classList.toggle("active", activeTab === "rem");
+      document.getElementById("tab-rld").classList.toggle("active", activeTab === "rld");
+      const url = tabUrls[activeTab] || "";
+      document.getElementById("site-url").value = url;
+      document.getElementById("open-tab-btn").href = url;
+      if (reloadIframe) {
+        document.getElementById("site-frame").src = url;
+      }
+    }
+
+    function switchTab(tab) {
+      activeTab = tab;
+      applyActiveTabToUi(true);
+    }
+
+    function onManualUrlEdit() {
+      const val = document.getElementById("site-url").value.trim();
+      tabUrls[activeTab] = val;
+      document.getElementById("open-tab-btn").href = val;
+    }
+
+    function loadFrame() {
+      const url = document.getElementById("site-url").value.trim();
+      if (!url) return;
+      tabUrls[activeTab] = url;
+      document.getElementById("open-tab-btn").href = url;
+      document.getElementById("site-frame").src = url;
+    }
+
+    function showFeedback(text, type = "checked") {
+      const box = document.getElementById("svista-feedback");
+      box.className = "feedback " + type;
+      box.textContent = text;
+    }
+
+    function applyLinksSnapshot(links, manualAction = false) {
+      if (!links) return;
+      let activeUrlChanged = false;
+
+      if (links.rem && links.rem !== tabUrls.rem) {
+        tabUrls.rem = links.rem;
+        if (activeTab === "rem") activeUrlChanged = true;
+      }
+      if (links.rld && links.rld !== tabUrls.rld) {
+        tabUrls.rld = links.rld;
+        if (activeTab === "rld") activeUrlChanged = true;
+      }
+      if (activeUrlChanged) {
+        applyActiveTabToUi(true);
+      }
+
+      const meta = document.getElementById("svista-meta");
+      const parts = [];
+      if (links.last_check) parts.push("Ultimo controllo: " + links.last_check);
+      if (links.last_update) parts.push("Ultimo aggiornamento link: " + links.last_update);
+      meta.textContent = parts.join(" — ");
+
+      if (links.last_error) {
+        showFeedback("Errore durante il controllo di svista.html: " + links.last_error, "err");
+        return;
+      }
+
+      const changedKeys = links.last_changed_keys || [];
+      const hasNewUpdate = links.last_update && links.last_update !== lastSeenUpdate;
+      const hasNewCheck = (links.check_count || 0) !== lastSeenCheckCount;
+
+      if (hasNewUpdate && changedKeys.length > 0) {
+        lastSeenUpdate = links.last_update;
+        lastSeenCheckCount = links.check_count || lastSeenCheckCount;
+        showFeedback(
+          "Link aggiornato automaticamente da svista.html per: " + changedKeys.join(", ") + " (" + links.last_update + ")",
+          "updated"
+        );
+      } else if (manualAction || hasNewCheck) {
+        lastSeenCheckCount = links.check_count || lastSeenCheckCount;
+        if (links.last_update) lastSeenUpdate = links.last_update;
+        showFeedback(
+          "Controllo completato su svista.html (" + (links.last_check || "") + "): nessun cambio rispetto ai link già attivi.",
+          "checked"
+        );
+      }
+    }
+
+    async function forceRefreshLinks() {
+      const btn = document.getElementById("refresh-btn");
+      btn.disabled = true;
+      btn.textContent = "Controllo in corso...";
+      try {
+        const res = await fetch("/api/refresh-links", { method: "POST" });
+        const data = await res.json();
+        if (data.links) applyLinksSnapshot(data.links, true);
+      } catch (e) {
+        showFeedback("Errore di rete durante il controllo di svista.html", "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Controlla svista ora";
+      }
+    }
+
+    async function sendToIrc() {
+      const input = document.getElementById("irc-input");
+      const text = input.value.trim();
+      const box = document.getElementById("irc-msg");
+      if (!text) return;
+      const res = await fetch("/api/send-irc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text })
+      });
+      const data = await res.json();
+      box.style.display = "block";
+      box.textContent = data.message || data.error || "Operazione completata.";
+      if (data.ok) input.value = "";
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch("/api/status");
+        const data = await res.json();
+        const el = document.getElementById("irc-status");
+        if (data.irc_connected && data.irc_joined) {
+          el.className = "status-ok";
+          el.textContent = "Connesso e unito al canale IRC";
+        } else if (data.irc_connected) {
+          el.className = "status-warn";
+          el.textContent = "Connesso al server IRC, in attesa di entrare nel canale...";
+        } else {
+          el.className = "status-warn";
+          el.textContent = "Disconnesso dal server IRC (riconnessione automatica)";
+        }
+
+        if (data.links) applyLinksSnapshot(data.links, false);
+
+        const tbody = document.getElementById("dl-body");
+        if (data.downloads && data.downloads.length > 0) {
+          tbody.innerHTML = data.downloads.map(d =>
+            `<tr><td>${d.filename}</td><td>${d.percent}%</td><td>${d.status}</td></tr>`
+          ).join("");
+        }
+      } catch (e) {}
+    }
+
+    applyActiveTabToUi(true);
+    setInterval(refreshStatus, 2500);
+    refreshStatus();
+  </script>
+</body>
+</html>

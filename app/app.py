@@ -1,0 +1,279 @@
+import os, re, time, socket, struct, logging, threading
+from datetime import datetime, timezone
+from urllib.parse import urljoin
+import requests
+from bs4 import BeautifulSoup
+from flask import Flask, render_template, request, jsonify
+
+SVISTA_URL = os.getenv("SVISTA_URL", "https://www.fungoepigeo.eu/svista.html")
+DEFAULT_REM_URL = os.getenv("REM_URL", "http://rem.keyhosting.org/copia/0GG11LG10RN0D3LL4V3R1T454321.php")
+DEFAULT_RLD_URL = os.getenv("RLD_URL", "http://rld.keyhosting.org/cerco/M1TT1MU4LL4RM3PR1M4D3LT3MP04321.php")
+SVISTA_POLL_SECONDS = int(os.getenv("SVISTA_POLL_SECONDS", "300"))
+
+IRC_SERVER = os.getenv("IRC_SERVER", "irc.explosionirc.net")
+IRC_PORT = int(os.getenv("IRC_PORT", "6667"))
+IRC_CHANNEL = os.getenv("IRC_CHANNEL", "#reloaded")
+IRC_NICK = os.getenv("IRC_NICK", "TrueNAS_WebDL")
+DOWNLOAD_DIR = "/downloads"
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+app = Flask(__name__)
+
+downloads_status = {}
+status_lock = threading.Lock()
+
+links_lock = threading.Lock()
+site_links = {
+    "rem": DEFAULT_REM_URL,
+    "rld": DEFAULT_RLD_URL,
+    "svista_url": SVISTA_URL,
+    "last_check": None,
+    "last_update": None,
+    "last_error": None,
+    "last_changed_keys": [],
+    "check_count": 0,
+}
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+def extract_url_from_element(el, base_url):
+    href = (el.get("href") or "").strip()
+    if href and not href.startswith("#") and not href.lower().startswith("javascript:"):
+        return urljoin(base_url, href)
+    onclick = str(el.get("onclick") or "")
+    m = re.search(r"""(?:window\.open|location\.href\s*=)\s*['"]([^'"]+)['"]""", onclick, re.IGNORECASE)
+    if m:
+        return urljoin(base_url, m.group(1))
+    child_a = el.find("a", href=True)
+    if child_a:
+        ch_href = child_a.get("href", "").strip()
+        if ch_href and not ch_href.startswith("#") and not ch_href.lower().startswith("javascript:"):
+            return urljoin(base_url, ch_href)
+    return None
+
+def parse_svista_links(html_text, base_url):
+    soup = BeautifulSoup(html_text, "html.parser")
+    found = {}
+
+    for el in soup.find_all(["a", "button", "input", "div", "span"]):
+        candidate_url = extract_url_from_element(el, base_url)
+        label_text = " ".join(
+            filter(None, [
+                el.get_text(" ", strip=True),
+                str(el.get("value") or ""),
+                str(el.get("title") or ""),
+                str(el.get("aria-label") or ""),
+                str(el.get("id") or ""),
+                " ".join(el.get("class") or []),
+            ])
+        ).lower()
+
+        if candidate_url:
+            low_url = candidate_url.lower()
+            if "rld" in low_url or re.search(r"\brld\b", label_text):
+                found.setdefault("rld", candidate_url)
+            if "rem" in low_url or re.search(r"\brem\b", label_text):
+                found.setdefault("rem", candidate_url)
+
+    for m in re.finditer(r"""https?://[^\s"'<>()]+""", html_text, re.IGNORECASE):
+        raw_u = m.group(0).rstrip(".,;]")
+        low_u = raw_u.lower()
+        if "rld" in low_u and "keyhosting" in low_u:
+            found.setdefault("rld", raw_u)
+        elif "rem" in low_u and "keyhosting" in low_u:
+            found.setdefault("rem", raw_u)
+
+    return found
+
+def refresh_svista_links():
+    headers = {"User-Agent": "Mozilla/5.0"}
+    checked_at = now_iso()
+    try:
+        resp = requests.get(SVISTA_URL, headers=headers, timeout=15)
+        resp.raise_for_status()
+        parsed = parse_svista_links(resp.text, resp.url)
+        changed_keys = []
+        with links_lock:
+            site_links["last_check"] = checked_at
+            site_links["last_error"] = None
+            site_links["check_count"] = site_links.get("check_count", 0) + 1
+            for key in ("rem", "rld"):
+                new_val = parsed.get(key)
+                if new_val and new_val != site_links[key]:
+                    site_links[key] = new_val
+                    changed_keys.append(key.upper())
+                    logging.info(f"Aggiornato link {key.upper()} da svista.html: {new_val}")
+            if changed_keys or site_links["last_update"] is None:
+                site_links["last_update"] = checked_at
+            site_links["last_changed_keys"] = changed_keys
+            snapshot = dict(site_links)
+        return True, snapshot, len(changed_keys) > 0, changed_keys
+    except Exception as e:
+        logging.warning(f"Errore controllo svista.html: {e}")
+        with links_lock:
+            site_links["last_check"] = checked_at
+            site_links["last_error"] = str(e)
+            site_links["check_count"] = site_links.get("check_count", 0) + 1
+            snapshot = dict(site_links)
+        return False, snapshot, False, []
+
+def svista_poller_loop():
+    while True:
+        refresh_svista_links()
+        time.sleep(max(30, SVISTA_POLL_SECONDS))
+
+def handle_dcc_send(filename, ip_int, port, filesize):
+    ip_addr = socket.inet_ntoa(struct.pack("!I", int(ip_int)))
+    port, filesize = int(port), int(filesize)
+    safe_filename = os.path.basename(filename.strip('"'))
+    filepath = os.path.join(DOWNLOAD_DIR, safe_filename)
+    with status_lock:
+        downloads_status[safe_filename] = {
+            "filename": safe_filename,
+            "received": 0,
+            "total": filesize,
+            "percent": 0,
+            "status": "In download...",
+        }
+    try:
+        dcc_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        dcc_sock.settimeout(30)
+        dcc_sock.connect((ip_addr, port))
+        bytes_received = 0
+        with open(filepath, "wb") as f:
+            while bytes_received < filesize:
+                chunk = dcc_sock.recv(16384)
+                if not chunk:
+                    break
+                f.write(chunk)
+                bytes_received += len(chunk)
+                dcc_sock.sendall(struct.pack("!I", bytes_received & 0xFFFFFFFF))
+                if filesize > 0:
+                    with status_lock:
+                        downloads_status[safe_filename]["received"] = bytes_received
+                        downloads_status[safe_filename]["percent"] = round((bytes_received / filesize) * 100, 1)
+        dcc_sock.close()
+        with status_lock:
+            downloads_status[safe_filename]["status"] = "Completato"
+            downloads_status[safe_filename]["percent"] = 100
+    except Exception as e:
+        with status_lock:
+            downloads_status[safe_filename]["status"] = f"Errore: {e}"
+
+class IRCClient:
+    def __init__(self):
+        self.sock, self.connected, self.joined, self.first_connection_done = None, False, False, False
+
+    def connect_and_run(self):
+        while True:
+            try:
+                self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.sock.connect((IRC_SERVER, IRC_PORT))
+                self.send_raw(f"NICK {IRC_NICK}")
+                self.send_raw(f"USER {IRC_NICK} 0 * :TrueNAS IRC Downloader")
+                self.connected = True
+                self.listen_loop()
+            except Exception:
+                self.connected = False
+                self.joined = False
+                time.sleep(15)
+
+    def send_raw(self, msg):
+        if self.sock:
+            self.sock.sendall((msg + "\r\n").encode("utf-8"))
+
+    def send_xdcc_or_text(self, text):
+        if not self.connected or not self.joined:
+            return False, "Non ancora connesso al canale."
+        clean = re.sub(r"\s+", " ", text.strip())
+        m = re.match(r"^/msg\s+(\S+)\s+(.+)$", clean, re.IGNORECASE)
+        if m:
+            self.send_raw(f"PRIVMSG {m.group(1)} :{m.group(2).strip()}")
+            return True, f"Comando inviato al bot {m.group(1)}: {m.group(2).strip()}"
+        self.send_raw(f"PRIVMSG {IRC_CHANNEL} :{clean}")
+        return True, f"Inviato in {IRC_CHANNEL}: {clean}"
+
+    def listen_loop(self):
+        buffer = ""
+        while self.connected:
+            data = self.sock.recv(4096).decode("utf-8", errors="ignore")
+            if not data:
+                self.connected = False
+                break
+            buffer += data
+            while "\r\n" in buffer:
+                line, buffer = buffer.split("\r\n", 1)
+                self.handle_line(line)
+
+    def handle_line(self, line):
+        if line.startswith("PING "):
+            self.send_raw(f"PONG {line.split(' ', 1)[1]}")
+            return
+        if " 001 " in line:
+            self.send_raw(f"JOIN {IRC_CHANNEL}")
+        if f" 366 {IRC_NICK} {IRC_CHANNEL}" in line:
+            self.joined = True
+            if not self.first_connection_done:
+                self.first_connection_done = True
+                self.send_raw(f"PRIVMSG {IRC_CHANNEL} :ciao")
+        dcc_match = re.search(r'PRIVMSG\s+\S+\s+:\x01DCC SEND\s+(".*?"|\S+)\s+(\d+)\s+(\d+)\s+(\d+)\x01', line)
+        if dcc_match:
+            threading.Thread(target=handle_dcc_send, args=dcc_match.groups(), daemon=True).start()
+
+irc_bot = IRCClient()
+
+@app.route("/")
+def index():
+    with links_lock:
+        snap = dict(site_links)
+    return render_template(
+        "index.html",
+        channel=IRC_CHANNEL,
+        server=IRC_SERVER,
+        rem_url=snap["rem"],
+        rld_url=snap["rld"],
+        svista_url=snap["svista_url"],
+    )
+
+@app.route("/api/links", methods=["GET"])
+def api_links():
+    with links_lock:
+        return jsonify({"ok": True, "links": dict(site_links)})
+
+@app.route("/api/refresh-links", methods=["POST"])
+def api_refresh_links():
+    ok, snap, changed, changed_keys = refresh_svista_links()
+    return jsonify({
+        "ok": ok,
+        "changed": changed,
+        "changed_keys": changed_keys,
+        "links": snap,
+    })
+
+@app.route("/api/send-irc", methods=["POST"])
+def api_send_irc():
+    text = (request.get_json() or {}).get("text", "").strip()
+    if not text:
+        return jsonify({"ok": False, "error": "Comando vuoto."})
+    ok, msg = irc_bot.send_xdcc_or_text(text)
+    return jsonify({"ok": ok, "message": msg})
+
+@app.route("/api/status", methods=["GET"])
+def api_status():
+    with status_lock:
+        dl_list = list(downloads_status.values())
+    with links_lock:
+        snap = dict(site_links)
+    return jsonify({
+        "irc_connected": irc_bot.connected,
+        "irc_joined": irc_bot.joined,
+        "downloads": dl_list,
+        "links": snap,
+    })
+
+if __name__ == "__main__":
+    threading.Thread(target=svista_poller_loop, daemon=True).start()
+    threading.Thread(target=irc_bot.connect_and_run, daemon=True).start()
+    app.run(host="0.0.0.0", port=8080)
