@@ -14,14 +14,21 @@ IRC_SERVER = os.getenv("IRC_SERVER", "irc.explosionirc.net")
 IRC_PORT = int(os.getenv("IRC_PORT", "6667"))
 IRC_CHANNEL = os.getenv("IRC_CHANNEL", "#reloaded")
 IRC_NICK = os.getenv("IRC_NICK", "TrueNAS_WebDL")
-DOWNLOAD_DIR = "/downloads"
+DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "/downloads")
+NAS_ROOT_DIR = os.getenv("NAS_ROOT_DIR", "/nas_smb")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+if os.path.isdir(NAS_ROOT_DIR):
+    os.makedirs(NAS_ROOT_DIR, exist_ok=True)
+
 app = Flask(__name__)
 
 downloads_status = {}
 status_lock = threading.Lock()
+
+dest_lock = threading.Lock()
+selected_download_dir = DOWNLOAD_DIR
 
 links_lock = threading.Lock()
 site_links = {
@@ -37,6 +44,42 @@ site_links = {
 
 def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+def list_allowed_folders():
+    folders = []
+    if os.path.isdir(DOWNLOAD_DIR):
+        folders.append(DOWNLOAD_DIR)
+
+    if os.path.isdir(NAS_ROOT_DIR):
+        root_real = os.path.realpath(NAS_ROOT_DIR)
+        folders.append(root_real)
+        for current_root, dirnames, _ in os.walk(root_real):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not d.startswith(".") and d != "@eaDir"
+            )
+            for d in dirnames:
+                full_path = os.path.realpath(os.path.join(current_root, d))
+                if full_path == root_real or full_path.startswith(root_real + os.sep):
+                    folders.append(full_path)
+
+    unique = []
+    for p in folders:
+        if p not in unique:
+            unique.append(p)
+    return unique
+
+def resolve_safe_target_dir(candidate_dir):
+    allowed = list_allowed_folders()
+    if candidate_dir:
+        cand_real = os.path.realpath(candidate_dir)
+        if cand_real in allowed and os.path.isdir(cand_real):
+            return cand_real
+    with dest_lock:
+        curr = os.path.realpath(selected_download_dir)
+    if curr in allowed and os.path.isdir(curr):
+        return curr
+    return DOWNLOAD_DIR
 
 def extract_url_from_element(el, base_url):
     href = (el.get("href") or "").strip()
@@ -124,14 +167,18 @@ def svista_poller_loop():
         refresh_svista_links()
         time.sleep(max(30, SVISTA_POLL_SECONDS))
 
-def handle_dcc_send(filename, ip_int, port, filesize):
+def handle_dcc_send(filename, ip_int, port, filesize, target_dir=None):
     ip_addr = socket.inet_ntoa(struct.pack("!I", int(ip_int)))
     port, filesize = int(port), int(filesize)
     safe_filename = os.path.basename(filename.strip('"'))
-    filepath = os.path.join(DOWNLOAD_DIR, safe_filename)
+    save_dir = resolve_safe_target_dir(target_dir)
+    os.makedirs(save_dir, exist_ok=True)
+    filepath = os.path.join(save_dir, safe_filename)
+
     with status_lock:
         downloads_status[safe_filename] = {
             "filename": safe_filename,
+            "dest_dir": save_dir,
             "received": 0,
             "total": filesize,
             "percent": 0,
@@ -306,7 +353,12 @@ class IRCClient:
                 self.send_raw(f"PRIVMSG {IRC_CHANNEL} :ciao")
         dcc_match = re.search(r'PRIVMSG\s+\S+\s+:\x01DCC SEND\s+(".*?"|\S+)\s+(\d+)\s+(\d+)\s+(\d+)\x01', line)
         if dcc_match:
-            threading.Thread(target=handle_dcc_send, args=dcc_match.groups(), daemon=True).start()
+            target_dir = resolve_safe_target_dir(None)
+            threading.Thread(
+                target=handle_dcc_send,
+                args=(*dcc_match.groups(), target_dir),
+                daemon=True
+            ).start()
 
 irc_bot = IRCClient()
 
@@ -322,6 +374,30 @@ def index():
         rld_url=snap["rld"],
         svista_url=snap["svista_url"],
     )
+
+@app.route("/api/folders", methods=["GET"])
+def api_folders():
+    folders = list_allowed_folders()
+    current_dir = resolve_safe_target_dir(None)
+    return jsonify({
+        "ok": True,
+        "folders": folders,
+        "selected_dir": current_dir,
+        "nas_root": NAS_ROOT_DIR,
+        "nas_mounted": os.path.isdir(NAS_ROOT_DIR),
+    })
+
+@app.route("/api/select-folder", methods=["POST"])
+def api_select_folder():
+    global selected_download_dir
+    folder = ((request.get_json() or {}).get("folder") or "").strip()
+    allowed = list_allowed_folders()
+    cand_real = os.path.realpath(folder)
+    if cand_real not in allowed or not os.path.isdir(cand_real):
+        return jsonify({"ok": False, "error": "Cartella non valida o non consentita."})
+    with dest_lock:
+        selected_download_dir = cand_real
+    return jsonify({"ok": True, "selected_dir": cand_real})
 
 @app.route("/api/links", methods=["GET"])
 def api_links():
@@ -340,11 +416,20 @@ def api_refresh_links():
 
 @app.route("/api/send-irc", methods=["POST"])
 def api_send_irc():
-    text = (request.get_json() or {}).get("text", "").strip()
+    global selected_download_dir
+    payload = request.get_json() or {}
+    text = (payload.get("text") or "").strip()
+    folder = (payload.get("folder") or "").strip()
+    if folder:
+        allowed = list_allowed_folders()
+        cand_real = os.path.realpath(folder)
+        if cand_real in allowed and os.path.isdir(cand_real):
+            with dest_lock:
+                selected_download_dir = cand_real
     if not text:
         return jsonify({"ok": False, "error": "Comando vuoto."})
     ok, msg = irc_bot.send_xdcc_or_text(text)
-    return jsonify({"ok": ok, "message": msg})
+    return jsonify({"ok": ok, "message": msg, "selected_dir": resolve_safe_target_dir(None)})
 
 @app.route("/api/irc/connect", methods=["POST"])
 def api_irc_connect():
@@ -367,6 +452,7 @@ def api_status():
         "irc_connected": irc_bot.connected,
         "irc_joined": irc_bot.joined,
         "manual_disconnect": irc_bot.manual_disconnect,
+        "selected_dir": resolve_safe_target_dir(None),
         "downloads": dl_list,
         "links": snap,
     })
