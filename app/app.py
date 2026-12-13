@@ -164,25 +164,90 @@ def handle_dcc_send(filename, ip_int, port, filesize):
 
 class IRCClient:
     def __init__(self):
-        self.sock, self.connected, self.joined, self.first_connection_done = None, False, False, False
+        self.sock = None
+        self.connected = False
+        self.joined = False
+        self.first_connection_done = False
+        self.manual_disconnect = False
+        self.lock = threading.Lock()
+        self.worker_thread = None
+
+    def start_background_loop(self):
+        with self.lock:
+            if self.worker_thread and self.worker_thread.is_alive():
+                return
+            self.manual_disconnect = False
+            self.worker_thread = threading.Thread(target=self.connect_and_run, daemon=True)
+            self.worker_thread.start()
+
+    def connect_manual(self):
+        with self.lock:
+            self.manual_disconnect = False
+            if self.connected:
+                return True, "Già connesso al server IRC."
+            if not (self.worker_thread and self.worker_thread.is_alive()):
+                self.worker_thread = threading.Thread(target=self.connect_and_run, daemon=True)
+                self.worker_thread.start()
+        return True, "Connessione IRC avviata."
+
+    def disconnect_manual(self):
+        with self.lock:
+            self.manual_disconnect = True
+            sock = self.sock
+            self.sock = None
+            self.connected = False
+            self.joined = False
+        if sock:
+            try:
+                sock.sendall(b"QUIT :Disconnessione manuale\r\n")
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+        return True, "Disconnesso dal server IRC."
 
     def connect_and_run(self):
         while True:
+            with self.lock:
+                if self.manual_disconnect:
+                    break
             try:
-                self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                self.sock.connect((IRC_SERVER, IRC_PORT))
+                new_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                new_sock.settimeout(30)
+                new_sock.connect((IRC_SERVER, IRC_PORT))
+                with self.lock:
+                    if self.manual_disconnect:
+                        new_sock.close()
+                        break
+                    self.sock = new_sock
+                    self.connected = True
+                    self.joined = False
                 self.send_raw(f"NICK {IRC_NICK}")
                 self.send_raw(f"USER {IRC_NICK} 0 * :TrueNAS IRC Downloader")
-                self.connected = True
                 self.listen_loop()
             except Exception:
-                self.connected = False
-                self.joined = False
-                time.sleep(15)
+                with self.lock:
+                    sock = self.sock
+                    self.sock = None
+                    self.connected = False
+                    self.joined = False
+                if sock:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+            with self.lock:
+                if self.manual_disconnect:
+                    break
+            time.sleep(15)
 
     def send_raw(self, msg):
-        if self.sock:
-            self.sock.sendall((msg + "\r\n").encode("utf-8"))
+        with self.lock:
+            sock = self.sock
+        if sock:
+            sock.sendall((msg + "\r\n").encode("utf-8"))
 
     def send_xdcc_or_text(self, text):
         if not self.connected or not self.joined:
@@ -197,15 +262,33 @@ class IRCClient:
 
     def listen_loop(self):
         buffer = ""
-        while self.connected:
-            data = self.sock.recv(4096).decode("utf-8", errors="ignore")
-            if not data:
-                self.connected = False
+        while True:
+            with self.lock:
+                if self.manual_disconnect or not self.connected or not self.sock:
+                    break
+                sock = self.sock
+            try:
+                raw = sock.recv(4096)
+                if not raw:
+                    break
+                buffer += raw.decode("utf-8", errors="ignore")
+                while "\r\n" in buffer:
+                    line, buffer = buffer.split("\r\n", 1)
+                    self.handle_line(line)
+            except socket.timeout:
+                continue
+            except Exception:
                 break
-            buffer += data
-            while "\r\n" in buffer:
-                line, buffer = buffer.split("\r\n", 1)
-                self.handle_line(line)
+        with self.lock:
+            sock = self.sock
+            self.sock = None
+            self.connected = False
+            self.joined = False
+        if sock:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
     def handle_line(self, line):
         if line.startswith("PING "):
@@ -214,9 +297,12 @@ class IRCClient:
         if " 001 " in line:
             self.send_raw(f"JOIN {IRC_CHANNEL}")
         if f" 366 {IRC_NICK} {IRC_CHANNEL}" in line:
-            self.joined = True
-            if not self.first_connection_done:
-                self.first_connection_done = True
+            with self.lock:
+                self.joined = True
+                first_done = self.first_connection_done
+                if not self.first_connection_done:
+                    self.first_connection_done = True
+            if not first_done:
                 self.send_raw(f"PRIVMSG {IRC_CHANNEL} :ciao")
         dcc_match = re.search(r'PRIVMSG\s+\S+\s+:\x01DCC SEND\s+(".*?"|\S+)\s+(\d+)\s+(\d+)\s+(\d+)\x01', line)
         if dcc_match:
@@ -260,6 +346,16 @@ def api_send_irc():
     ok, msg = irc_bot.send_xdcc_or_text(text)
     return jsonify({"ok": ok, "message": msg})
 
+@app.route("/api/irc/connect", methods=["POST"])
+def api_irc_connect():
+    ok, msg = irc_bot.connect_manual()
+    return jsonify({"ok": ok, "message": msg, "irc_connected": irc_bot.connected, "irc_joined": irc_bot.joined})
+
+@app.route("/api/irc/disconnect", methods=["POST"])
+def api_irc_disconnect():
+    ok, msg = irc_bot.disconnect_manual()
+    return jsonify({"ok": ok, "message": msg, "irc_connected": irc_bot.connected, "irc_joined": irc_bot.joined})
+
 @app.route("/api/status", methods=["GET"])
 def api_status():
     with status_lock:
@@ -269,11 +365,12 @@ def api_status():
     return jsonify({
         "irc_connected": irc_bot.connected,
         "irc_joined": irc_bot.joined,
+        "manual_disconnect": irc_bot.manual_disconnect,
         "downloads": dl_list,
         "links": snap,
     })
 
 if __name__ == "__main__":
     threading.Thread(target=svista_poller_loop, daemon=True).start()
-    threading.Thread(target=irc_bot.connect_and_run, daemon=True).start()
+    irc_bot.start_background_loop()
     app.run(host="0.0.0.0", port=8080)
