@@ -4,13 +4,16 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: build-and-push
+  cancel-in-progress: false
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
-    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: write
       packages: write
@@ -22,7 +25,7 @@ jobs:
           fetch-depth: 0
 
       - name: Create next progressive tag
-        if: github.ref == 'refs/heads/main'
+        id: tag
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -38,7 +41,11 @@ jobs:
 
           git tag "$NEXT_TAG"
           git push origin "$NEXT_TAG"
-          git fetch --tags origin
+
+          VERSION="${NEXT_TAG#v}"
+          IFS='.' read -r MA MI _ <<< "$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "minor=$MA.$MI" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -56,10 +63,10 @@ jobs:
         with:
           images: ghcr.io/moby90/irc-downloader
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest
             type=sha,prefix=sha-
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ steps.tag.outputs.version }}
+            type=raw,value=${{ steps.tag.outputs.minor }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -69,3 +76,5 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          sbom: false
